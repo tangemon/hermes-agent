@@ -167,11 +167,45 @@ class _SafeWriter:
         return getattr(self._inner, name)
 
 
+def _should_bypass_proxy(host: str) -> bool:
+    """Check if the given host should bypass proxy based on no_proxy settings."""
+    no_proxy = os.environ.get("no_proxy", os.environ.get("NO_PROXY", "")).strip()
+    if not no_proxy:
+        return False
+
+    # Handle special "*" wildcard (bypass all)
+    if no_proxy == "*":
+        return True
+
+    host_lower = host.lower()
+    for pattern in no_proxy.split(","):
+        pattern = pattern.strip().lower()
+        if not pattern:
+            continue
+
+        # Handle domain patterns like *.example.com or .example.com
+        if pattern.startswith("*."):
+            suffix = pattern[2:]
+            if host_lower.endswith(suffix) or host_lower == suffix[1:]:
+                return True
+        elif pattern.startswith("."):
+            suffix = pattern[1:]
+            if host_lower.endswith(suffix) or host_lower == suffix:
+                return True
+        elif pattern == host_lower:
+            return True
+        elif host_lower.endswith(pattern):
+            return True
+
+    return False
+
+
 def _get_proxy_from_env() -> Optional[str]:
     """Read proxy URL from environment variables.
 
     Checks HTTPS_PROXY, HTTP_PROXY, ALL_PROXY (and lowercase variants) in order.
-    Returns the first valid proxy URL found, or None if no proxy is configured.
+    Returns the first valid proxy URL found, or None if no proxy is configured
+    or if the target host is in the no_proxy list.
     """
     for key in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY",
                 "https_proxy", "http_proxy", "all_proxy"):
@@ -4466,10 +4500,11 @@ class AIAgent:
         return False
 
     @staticmethod
-    def _build_keepalive_http_client() -> Any:
+    def _build_keepalive_http_client(base_url: str = None) -> Any:
         try:
             import httpx as _httpx
             import socket as _socket
+            from urllib.parse import urlparse
 
             _sock_opts = [(_socket.SOL_SOCKET, _socket.SO_KEEPALIVE, 1)]
             if hasattr(_socket, "TCP_KEEPIDLE"):
@@ -4482,6 +4517,14 @@ class AIAgent:
             # from env vars (allow_env_proxies = trust_env and transport is None).
             # Explicitly read proxy settings to ensure HTTP_PROXY/HTTPS_PROXY work.
             _proxy = _get_proxy_from_env()
+            # Check if we should bypass proxy for this host
+            if _proxy and base_url:
+                try:
+                    parsed = urlparse(base_url)
+                    if _should_bypass_proxy(parsed.hostname or ""):
+                        _proxy = None
+                except Exception:
+                    pass
             return _httpx.Client(
                 transport=_httpx.HTTPTransport(socket_options=_sock_opts),
                 proxy=_proxy,
@@ -4539,7 +4582,7 @@ class AIAgent:
                     if k in {"api_key", "base_url", "default_headers", "timeout", "http_client"}
                 }
                 if "http_client" not in safe_kwargs:
-                    keepalive_http = self._build_keepalive_http_client()
+                    keepalive_http = self._build_keepalive_http_client(base_url)
                     if keepalive_http is not None:
                         safe_kwargs["http_client"] = keepalive_http
                 client = GeminiNativeClient(**safe_kwargs)
@@ -4568,7 +4611,7 @@ class AIAgent:
         # Tests in ``tests/run_agent/test_create_openai_client_reuse.py`` and
         # ``tests/run_agent/test_sequential_chats_live.py`` pin this invariant.
         if "http_client" not in client_kwargs:
-            keepalive_http = self._build_keepalive_http_client()
+            keepalive_http = self._build_keepalive_http_client(client_kwargs.get("base_url"))
             if keepalive_http is not None:
                 client_kwargs["http_client"] = keepalive_http
         client = OpenAI(**client_kwargs)
